@@ -5,12 +5,16 @@ export LC_ALL=C
 cd "$(dirname "$0")"
 
 server_pid=""
+client1_pid=""
+client2_pid=""
 
 cleanup() {
-    if [[ -n "$server_pid" ]]; then
-        kill "$server_pid" 2>/dev/null || true
-        wait "$server_pid" 2>/dev/null || true
-    fi
+    for pid in "$client1_pid" "$client2_pid" "$server_pid"; do
+        if [[ -n "$pid" ]]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
 }
 
 trap cleanup EXIT
@@ -20,6 +24,7 @@ socket="/tmp/task${task}_$(id -u).sock"
 
 if [[ -e "$socket" ]]; then
     echo "Socket already exists: $socket"
+    echo "Stop the previous server first."
     exit 1
 fi
 
@@ -41,10 +46,14 @@ fi
 (
     perl -e '
         $| = 1;
-        for (1..2000) {
-            print "a";
-            select(undef, undef, undef, 0.001);
+        srand();
+
+        for (1..500) {
+            my $count = 1 + int(rand(50));
+            print "a" x $count;
+            select(undef, undef, undef, rand(0.01));
         }
+
         print "\n";
     ' | ./client
 ) &
@@ -53,17 +62,24 @@ client1_pid=$!
 (
     perl -e '
         $| = 1;
-        for (1..2000) {
-            print "b";
-            select(undef, undef, undef, 0.001);
+        srand();
+
+        for (1..500) {
+            my $count = 1 + int(rand(50));
+            print "b" x $count;
+            select(undef, undef, undef, rand(0.01));
         }
+
         print "\n";
     ' | ./client
 ) &
 client2_pid=$!
 
 wait "$client1_pid"
+client1_pid=""
+
 wait "$client2_pid"
+client2_pid=""
 
 echo
 echo "Both clients finished."
