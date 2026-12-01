@@ -10,8 +10,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+
 #define MAX_CLIENTS 64
-#define BUFFER_SIZE 8192
+#define BUFFER_SIZE 4096
 
 static volatile sig_atomic_t stopped = 0;
 
@@ -21,8 +22,7 @@ static void stop_handler(int signum)
     stopped = 1;
 }
 
-static int make_address(struct sockaddr_un *address,
-                        const char *path)
+static int make_address(struct sockaddr_un *address, const char *path)
 {
     size_t length = strlen(path);
 
@@ -41,10 +41,8 @@ static int make_address(struct sockaddr_un *address,
 static int set_nonblocking(int fd)
 {
     int flags = fcntl(fd, F_GETFL);
-
     if (flags == -1)
         return -1;
-
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
@@ -65,7 +63,6 @@ static int write_all(int fd, const char *buffer, size_t length)
         {
             if (errno == EINTR)
                 continue;
-
             return -1;
         }
 
@@ -76,6 +73,50 @@ static int write_all(int fd, const char *buffer, size_t length)
         }
 
         written += (size_t)n;
+    }
+    return 0;
+}
+
+static int print_line(int id, const unsigned char *line, size_t length)
+{
+    char prefix[64];
+    int n = snprintf(prefix, sizeof(prefix), "Client %d: ", id);
+
+    if (n < 0 || (size_t)n >= sizeof(prefix))
+        return -1;
+
+    if (write_all(STDOUT_FILENO, prefix, (size_t)n) == -1 ||
+        write_all(STDOUT_FILENO, (const char *)line, length) == -1 ||
+        write_all(STDOUT_FILENO, "\n", 1) == -1)
+        return -1;
+
+    return 0;
+}
+
+static int collect_lines(int id, unsigned char line[], size_t *used,
+                         const unsigned char *data, size_t length)
+{
+    for (size_t i = 0; i < length; i++)
+    {
+        unsigned char ch = data[i];
+
+        if (ch == '\n')
+        {
+            if (*used > 0 && print_line(id, line, *used) == -1)
+                return -1;
+            *used = 0;
+        }
+        else if (ch != '\r')
+        {
+            if (*used == BUFFER_SIZE)
+            {
+                if (print_line(id, line, *used) == -1)
+                    return -1;
+                *used = 0;
+            }
+
+            line[(*used)++] = (unsigned char)toupper(ch);
+        }
     }
 
     return 0;
@@ -88,12 +129,10 @@ static int free_slot(struct pollfd fds[])
         if (fds[i].fd == -1)
             return i;
     }
-
     return -1;
 }
 
-static void close_client(struct pollfd fds[], int ids[],
-                         int index)
+static void close_client(struct pollfd fds[], int ids[], int index)
 {
     fprintf(stderr, "Client %d disconnected\n", ids[index]);
 
@@ -103,15 +142,6 @@ static void close_client(struct pollfd fds[], int ids[],
     fds[index].revents = 0;
     ids[index] = 0;
 }
-
-/*
- * Synchronization:
- * stage 0: wait for two clients
- * stage 1: client 1 sends "Hello "
- * stage 2: client 2 sends "good day\n"
- * stage 3: client 1 sends "World\n"
- * stage 4: demonstration completed
- */
 
 static int process_sync(struct pollfd fds[],
                         int roles[], size_t received[],
@@ -130,7 +160,6 @@ static int process_sync(struct pollfd fds[],
     {
         if (errno == EINTR || would_block())
             return 0;
-
         perror("read sync");
         return -1;
     }
@@ -156,9 +185,7 @@ static int process_sync(struct pollfd fds[],
         }
 
         roles[index] = buffer[0];
-
-        fprintf(stderr, "Sync client %d registered\n",
-                roles[index]);
+        fprintf(stderr, "Sync client %d registered\n", roles[index]);
 
         int first = -1;
         int second = -1;
@@ -179,7 +206,6 @@ static int process_sync(struct pollfd fds[],
             *stage = 1;
             fds[first].events |= POLLOUT;
         }
-
         return 0;
     }
 
@@ -247,6 +273,8 @@ static int serve(int listener, int sync_mode)
     int ids[MAX_CLIENTS + 1];
     int roles[MAX_CLIENTS + 1];
     size_t received[MAX_CLIENTS + 1];
+    unsigned char lines[MAX_CLIENTS + 1][BUFFER_SIZE];
+    size_t line_used[MAX_CLIENTS + 1];
 
     int next_id = 1;
     int accepted = 0;
@@ -262,6 +290,7 @@ static int serve(int listener, int sync_mode)
         ids[i] = 0;
         roles[i] = 0;
         received[i] = 0;
+        line_used[i] = 0;
     }
 
     fds[0].fd = listener;
@@ -332,7 +361,7 @@ static int serve(int listener, int sync_mode)
                 ids[slot] = next_id++;
                 roles[slot] = 0;
                 received[slot] = 0;
-
+                line_used[slot] = 0;
                 accepted++;
 
                 fprintf(stderr, "Client %d connected (fd=%d)\n",
@@ -365,7 +394,6 @@ static int serve(int listener, int sync_mode)
                 else if (n < 0 &&
                          (errno == EINTR || would_block()))
                 {
-                    /* Retry when poll reports POLLOUT again. */
                 }
                 else
                 {
@@ -407,11 +435,19 @@ static int serve(int listener, int sync_mode)
                 {
                     unsigned char buffer[BUFFER_SIZE];
 
-                    ssize_t n = read(fds[i].fd,
-                                     buffer, sizeof(buffer));
+                    ssize_t n = read(fds[i].fd, buffer, sizeof(buffer));
 
                     if (n == 0)
                     {
+                        if (line_used[i] > 0 &&
+                            print_line(ids[i], lines[i],
+                                       line_used[i]) == -1)
+                        {
+                            status = EXIT_FAILURE;
+                            goto cleanup;
+                        }
+
+                        line_used[i] = 0;
                         close_client(fds, ids, i);
                     }
                     else if (n < 0)
@@ -424,13 +460,9 @@ static int serve(int listener, int sync_mode)
                     }
                     else
                     {
-                        for (ssize_t j = 0; j < n; j++)
-                            buffer[j] =
-                                (unsigned char)toupper(buffer[j]);
-
-                        if (write_all(STDOUT_FILENO,
-                                      (const char *)buffer,
-                                      (size_t)n) == -1)
+                        if (collect_lines(ids[i], lines[i],
+                                          &line_used[i],
+                                          buffer, (size_t)n) == -1)
                         {
                             perror("write stdout");
                             status = EXIT_FAILURE;
@@ -506,7 +538,6 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    /* A disconnected sync client must not terminate the server via SIGPIPE. */
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
     {
         perror("signal SIGPIPE");
@@ -545,7 +576,8 @@ int main(int argc, char *argv[])
 
     printf("Server PID: %ld\n", (long)getpid());
     printf("Socket: %s\n", path);
-    printf("Mode: %s\n", sync_mode ? "synchronized" : "normal");
+    printf("Mode: %s\n",
+           sync_mode ? "synchronized" : "normal");
     printf("Waiting for clients...\n");
     fflush(stdout);
 

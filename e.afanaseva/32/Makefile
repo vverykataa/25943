@@ -5,10 +5,10 @@ LDLIBS = -lsocket -lrt -lpthread
 all: server client
 
 server: server.c
-	$(CC) $(CFLAGS) -o server server.c $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 
 client: client.c
-	$(CC) $(CFLAGS) -o client client.c $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $< $(LDLIBS)
 
 clean:
 	rm -f server client

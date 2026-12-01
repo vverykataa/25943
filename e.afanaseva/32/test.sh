@@ -24,7 +24,6 @@ socket="/tmp/task${task}_$(id -u).sock"
 
 if [[ -e "$socket" ]]; then
     echo "Socket already exists: $socket"
-    echo "Stop the previous server first."
     exit 1
 fi
 
@@ -48,13 +47,11 @@ fi
         $| = 1;
         srand();
 
-        for (1..500) {
-            my $count = 1 + int(rand(50));
-            print "a" x $count;
-            select(undef, undef, undef, rand(0.01));
+        for (1..80) {
+            my $count = 5 + int(rand(56));
+            print "a" x $count, "\n";
+            select(undef, undef, undef, 0.002 + rand(0.012));
         }
-
-        print "\n";
     ' | ./client
 ) &
 client1_pid=$!
@@ -64,13 +61,11 @@ client1_pid=$!
         $| = 1;
         srand();
 
-        for (1..500) {
-            my $count = 1 + int(rand(50));
-            print "b" x $count;
-            select(undef, undef, undef, rand(0.01));
+        for (1..80) {
+            my $count = 5 + int(rand(56));
+            print "b" x $count, "\n";
+            select(undef, undef, undef, 0.002 + rand(0.012));
         }
-
-        print "\n";
     ' | ./client
 ) &
 client2_pid=$!
@@ -81,5 +76,5 @@ client1_pid=""
 wait "$client2_pid"
 client2_pid=""
 
-echo
+sleep 1
 echo "Both clients finished."

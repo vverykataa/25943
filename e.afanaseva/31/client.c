@@ -11,13 +11,13 @@
 #include <sys/un.h>
 #include <termios.h>
 #include <unistd.h>
-#define INPUT_LIMIT 1024
-#define BUFFER_SIZE 8192
+
+#define INPUT_LIMIT 80
+#define BUFFER_SIZE 4096
 #define CONNECT_ATTEMPTS 30
 
 static struct termios old_terminal;
 static int terminal_changed = 0;
-
 static volatile sig_atomic_t stopped = 0;
 static volatile sig_atomic_t suspend_requested = 0;
 
@@ -25,8 +25,7 @@ static void restore_terminal(void)
 {
     if (terminal_changed)
     {
-        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH,
-                        &old_terminal);
+        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &old_terminal);
         terminal_changed = 0;
     }
 }
@@ -66,18 +65,15 @@ static int enable_terminal(void)
 {
     struct termios settings = old_terminal;
 
-    settings.c_lflag &= (tcflag_t) ~(
+    settings.c_lflag &= (tcflag_t)~(
         ICANON | ECHO | ECHONL | ISIG | IEXTEN);
-
-    settings.c_iflag &= (tcflag_t) ~(
+    settings.c_iflag &= (tcflag_t)~(
         IXON | IXOFF | ISTRIP | INLCR | IGNCR);
-
     settings.c_iflag |= ICRNL;
     settings.c_cc[VMIN] = 1;
     settings.c_cc[VTIME] = 0;
 
-    if (tcsetattr(STDIN_FILENO, TCSAFLUSH,
-                  &settings) == -1)
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &settings) == -1)
     {
         perror("tcsetattr");
         return -1;
@@ -93,16 +89,12 @@ static void redraw(const char *line, size_t length)
 
 #ifdef TIOCGWINSZ
     struct winsize window;
-
     if (ioctl(STDERR_FILENO, TIOCGWINSZ, &window) == 0 &&
         window.ws_col > 1)
-    {
         width = (size_t)window.ws_col - 1;
-    }
 #endif
 
     size_t start = length > width ? length - width : 0;
-
     fprintf(stderr, "\r\033[2K%.*s",
             (int)(length - start), line + start);
     fflush(stderr);
@@ -129,8 +121,7 @@ static int suspend_input(const char *line, size_t length)
     return 0;
 }
 
-static int make_address(struct sockaddr_un *address,
-                        const char *path)
+static int make_address(struct sockaddr_un *address, const char *path)
 {
     size_t length = strlen(path);
 
@@ -146,21 +137,18 @@ static int make_address(struct sockaddr_un *address,
     return 0;
 }
 
-static int write_all(int fd, const char *buffer,
-                     size_t length)
+static int write_all(int fd, const char *buffer, size_t length)
 {
     size_t written = 0;
 
     while (written < length)
     {
-        ssize_t n = write(fd, buffer + written,
-                          length - written);
+        ssize_t n = write(fd, buffer + written, length - written);
 
         if (n < 0)
         {
             if (errno == EINTR)
                 continue;
-
             perror("write socket");
             return -1;
         }
@@ -174,7 +162,6 @@ static int write_all(int fd, const char *buffer,
 
         written += (size_t)n;
     }
-
     return 0;
 }
 
@@ -185,9 +172,7 @@ static int connect_with_retry(int fd,
     {
         if (connect(fd, (const struct sockaddr *)address,
                     sizeof(*address)) == 0)
-        {
             return 0;
-        }
 
         if (errno != ENOENT && errno != ECONNREFUSED)
         {
@@ -267,7 +252,6 @@ static int read_key(unsigned char *key, int timeout)
     while (!stopped && !suspend_requested)
     {
         input.revents = 0;
-
         int ready = poll(&input, 1,
                          timeout < 0 ? 100 : timeout);
 
@@ -275,7 +259,6 @@ static int read_key(unsigned char *key, int timeout)
         {
             if (errno == EINTR)
                 continue;
-
             return -1;
         }
 
@@ -283,7 +266,6 @@ static int read_key(unsigned char *key, int timeout)
         {
             if (timeout >= 0)
                 return 0;
-
             continue;
         }
 
@@ -295,7 +277,6 @@ static int read_key(unsigned char *key, int timeout)
         if (errno != EINTR)
             return -1;
     }
-
     return -2;
 }
 
@@ -323,7 +304,6 @@ static void skip_escape(void)
             if (key == 7 ||
                 (previous_escape && key == '\\'))
                 return;
-
             previous_escape = (key == 27);
         }
     }
@@ -382,7 +362,6 @@ static int terminal_input(int fd)
                 status = EXIT_FAILURE;
                 break;
             }
-
             continue;
         }
 
@@ -415,7 +394,6 @@ static int terminal_input(int fd)
         {
             if (length == 0)
                 break;
-
             fputc('\a', stderr);
         }
         else if (key == 27)
@@ -429,7 +407,6 @@ static int terminal_input(int fd)
         {
             if (length > 0)
                 length--;
-
             redraw(line, length);
         }
         else if (key == 21 ||
@@ -444,10 +421,8 @@ static int terminal_input(int fd)
         {
             while (length > 0 && line[length - 1] == ' ')
                 length--;
-
             while (length > 0 && line[length - 1] != ' ')
                 length--;
-
             redraw(line, length);
         }
         else if (key == '\n' || key == '\r')
@@ -460,7 +435,6 @@ static int terminal_input(int fd)
                 status = EXIT_FAILURE;
                 break;
             }
-
             length = 0;
         }
         else if (key >= 32 && key <= 126)
@@ -471,21 +445,16 @@ static int terminal_input(int fd)
                 redraw(line, length);
             }
             else
-            {
                 fputc('\a', stderr);
-            }
         }
         else
-        {
             fputc('\a', stderr);
-        }
 
         fflush(stderr);
     }
 
     fputc('\n', stderr);
     restore_terminal();
-
     return stopped ? 128 + (int)stopped : status;
 }
 
@@ -501,7 +470,6 @@ static int transfer_input(int fd)
         {
             if (errno == EINTR)
                 continue;
-
             perror("read stdin");
             return EXIT_FAILURE;
         }
@@ -518,7 +486,6 @@ int main(int argc, char *argv[])
 {
     struct sockaddr_un address;
     struct sigaction action;
-
     char default_path[sizeof(address.sun_path)];
     const char *path;
 
@@ -544,9 +511,7 @@ int main(int argc, char *argv[])
         path_arg = 3;
     }
     else
-    {
         path_arg = 1;
-    }
 
     if (argc > path_arg + 1)
     {

@@ -2,6 +2,7 @@
 #if defined(__sun)
 #define __EXTENSIONS__ 1
 #endif
+
 #include <aio.h>
 #include <ctype.h>
 #include <errno.h>
@@ -11,10 +12,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+
 #define MAX_CLIENTS 64
-#define BUFFER_SIZE 8192
+#define BUFFER_SIZE 4096
 
 struct Client
 {
@@ -22,6 +25,12 @@ struct Client
     unsigned char buffer[BUFFER_SIZE];
     int number;
     int role;
+    unsigned char line[BUFFER_SIZE];
+    size_t line_used;
+    size_t bytes;
+    char label;
+    struct timeval first_byte;
+    int has_data;
 };
 
 static struct Client *clients[MAX_CLIENTS];
@@ -33,12 +42,15 @@ static pthread_t main_thread;
 static volatile sig_atomic_t stopping = 0;
 static int collector_done = 0;
 
-static const char *socket_path;
 static int listener = -1;
 static int sync_mode = 0;
 static int active = 0;
 static int next_number = 1;
 static int failed = 0;
+static double rate_a = 0.0;
+static double rate_b = 0.0;
+static int completed_a = 0;
+static int completed_b = 0;
 
 static int sync_stage = 0;
 static size_t sync_offset = 0;
@@ -59,6 +71,7 @@ static void *watch_termination(void *unused)
     (void)unused;
     int signum;
     int error = sigwait(&termination_signals, &signum);
+
     if (error == 0)
     {
         stopping = 1;
@@ -71,6 +84,7 @@ static void abort_sync_locked(void)
 {
     failed = 1;
     (void)pthread_kill(main_thread, SIGUSR2);
+
     for (int i = 0; i < MAX_CLIENTS; i++)
     {
         if (clients[i] != NULL)
@@ -78,8 +92,7 @@ static void abort_sync_locked(void)
     }
 }
 
-static int write_all(int fd, const unsigned char *data,
-                     size_t length)
+static int write_all(int fd, const unsigned char *data, size_t length)
 {
     while (length > 0)
     {
@@ -91,6 +104,7 @@ static int write_all(int fd, const unsigned char *data,
                 continue;
             return -1;
         }
+
         if (n == 0)
         {
             errno = EIO;
@@ -103,6 +117,118 @@ static int write_all(int fd, const unsigned char *data,
     return 0;
 }
 
+static int print_line(struct Client *client)
+{
+    char prefix[64];
+    int n = snprintf(prefix, sizeof(prefix),
+                     "Client %d: ", client->number);
+
+    if (n < 0 || (size_t)n >= sizeof(prefix))
+        return -1;
+
+    if (write_all(STDOUT_FILENO,
+                  (const unsigned char *)prefix, (size_t)n) == -1 ||
+        write_all(STDOUT_FILENO, client->line,
+                  client->line_used) == -1 ||
+        write_all(STDOUT_FILENO,
+                  (const unsigned char *)"\n", 1) == -1)
+        return -1;
+
+    client->line_used = 0;
+    return 0;
+}
+
+static int collect_lines(struct Client *client,
+                         const unsigned char *data, size_t length)
+{
+    if (!client->has_data)
+    {
+        (void)gettimeofday(&client->first_byte, NULL);
+        client->has_data = 1;
+    }
+
+    for (size_t i = 0; i < length; i++)
+    {
+        unsigned char ch = data[i];
+
+        if (ch == '\n')
+        {
+            if (client->line_used > 0 && print_line(client) == -1)
+                return -1;
+        }
+        else if (ch != '\r')
+        {
+            if (client->label == 0)
+            {
+                unsigned char upper = (unsigned char)toupper(ch);
+                if (upper == 'A' || upper == 'B')
+                    client->label = (char)upper;
+            }
+
+            client->bytes++;
+
+            if (client->line_used == BUFFER_SIZE &&
+                print_line(client) == -1)
+                return -1;
+
+            client->line[client->line_used++] =
+                (unsigned char)toupper(ch);
+        }
+    }
+
+    return 0;
+}
+
+static void print_stats(struct Client *client)
+{
+    if (client->line_used > 0)
+        (void)print_line(client);
+
+    if (!client->has_data ||
+        (client->label != 'A' && client->label != 'B'))
+        return;
+
+    struct timeval now;
+    (void)gettimeofday(&now, NULL);
+
+    double seconds =
+        (double)(now.tv_sec - client->first_byte.tv_sec) +
+        (double)(now.tv_usec - client->first_byte.tv_usec) / 1000000.0;
+
+    if (seconds < 0.000001)
+        seconds = 0.000001;
+
+    double rate = (double)client->bytes / seconds;
+
+    fprintf(stderr,
+            "Client %d (%c): %lu bytes, %.3f s, %.1f bytes/s\n",
+            client->number, client->label,
+            (unsigned long)client->bytes, seconds, rate);
+
+    if (client->label == 'A')
+    {
+        rate_a = rate;
+        completed_a = 1;
+    }
+    else
+    {
+        rate_b = rate;
+        completed_b = 1;
+    }
+
+    if (completed_a && completed_b)
+    {
+        if (rate_a > rate_b)
+            fprintf(stderr, "Faster in this run: client A\n");
+        else if (rate_b > rate_a)
+            fprintf(stderr, "Faster in this run: client B\n");
+        else
+            fprintf(stderr, "Equal rates in this run\n");
+
+        completed_a = completed_b = 0;
+    }
+}
+
 static int send_ack(struct Client *client)
 {
     const unsigned char ready = 1;
@@ -112,6 +238,7 @@ static int send_ack(struct Client *client)
         errno = EINVAL;
         return -1;
     }
+
     return write_all(client->request.aio_fildes, &ready, 1);
 }
 
@@ -132,6 +259,7 @@ static int sync_input(struct Client *client,
             fprintf(stderr, "Invalid sync client role\n");
             return -1;
         }
+
         if ((role == 1 && first_client != NULL) ||
             (role == 2 && second_client != NULL))
         {
@@ -140,6 +268,7 @@ static int sync_input(struct Client *client,
         }
 
         client->role = role;
+
         if (role == 1)
             first_client = client;
         else
@@ -179,8 +308,7 @@ static int sync_input(struct Client *client,
             return -1;
         }
 
-        unsigned char upper =
-            (unsigned char)toupper(data[i]);
+        unsigned char upper = (unsigned char)toupper(data[i]);
 
         if (write_all(STDOUT_FILENO, &upper, 1) == -1)
             return -1;
@@ -206,8 +334,7 @@ static int sync_input(struct Client *client,
             else
             {
                 sync_stage = 4;
-                fprintf(stderr,
-                        "Sync demonstration completed\n");
+                fprintf(stderr, "Sync demonstration completed\n");
             }
         }
     }
@@ -240,8 +367,7 @@ static void disconnect_client(int index, int error)
     if (sync_mode && client->role == 0 && sync_stage != 4)
         abort_sync_locked();
 
-    fprintf(stderr, "Client %d disconnected\n",
-            client->number);
+    fprintf(stderr, "Client %d disconnected\n", client->number);
 
     close(client->request.aio_fildes);
 
@@ -271,6 +397,7 @@ static void process_client(int index)
     {
         if (error > 0)
             errno = error;
+
         perror("aio read");
         disconnect_client(index, 1);
         return;
@@ -278,6 +405,8 @@ static void process_client(int index)
 
     if (count == 0)
     {
+        if (!sync_mode)
+            print_stats(client);
         disconnect_client(index, 0);
         return;
     }
@@ -287,21 +416,16 @@ static void process_client(int index)
         if (sync_input(client, client->buffer,
                        (size_t)count) == -1)
         {
-            fprintf(stderr, "Sync protocol or connection error\n");
+            fprintf(stderr,
+                    "Sync protocol or connection error\n");
             disconnect_client(index, 1);
             return;
         }
     }
     else
     {
-        for (ssize_t i = 0; i < count; i++)
-        {
-            client->buffer[i] =
-                (unsigned char)toupper(client->buffer[i]);
-        }
-
-        if (write_all(STDOUT_FILENO, client->buffer,
-                      (size_t)count) == -1)
+        if (collect_lines(client, client->buffer,
+                          (size_t)count) == -1)
         {
             perror("write stdout");
             disconnect_client(index, 1);
@@ -333,6 +457,7 @@ static void *collect_reads(void *unused)
         }
 
         pthread_mutex_lock(&mutex);
+
         if (collector_done)
         {
             pthread_mutex_unlock(&mutex);
@@ -356,6 +481,7 @@ static int add_client(int fd)
     pthread_mutex_lock(&mutex);
 
     int index = -1;
+
     for (int i = 0; i < MAX_CLIENTS; i++)
     {
         if (clients[i] == NULL)
@@ -427,6 +553,7 @@ static int serve(int listener_fd)
                 pthread_mutex_lock(&mutex);
                 int sync_failed = sync_mode && failed;
                 pthread_mutex_unlock(&mutex);
+
                 if (sync_failed)
                 {
                     accept_error = 1;
@@ -434,8 +561,10 @@ static int serve(int listener_fd)
                 }
                 continue;
             }
+
             if (stopping)
                 break;
+
             perror("accept");
             accept_error = 1;
             break;
@@ -452,20 +581,24 @@ static int serve(int listener_fd)
     }
 
     pthread_mutex_lock(&mutex);
+
     if (stopping || accept_error)
     {
         for (int i = 0; i < MAX_CLIENTS; i++)
             if (clients[i] != NULL)
-                (void)shutdown(clients[i]->request.aio_fildes, SHUT_RDWR);
+                (void)shutdown(clients[i]->request.aio_fildes,
+                               SHUT_RDWR);
     }
 
     while (active > 0)
         pthread_cond_wait(&finished, &mutex);
 
     int status = (stopping && !accept_error) ||
-                         (sync_mode && !failed && !accept_error && sync_stage == 4)
+                         (sync_mode && !failed && !accept_error &&
+                          sync_stage == 4)
                      ? EXIT_SUCCESS
                      : EXIT_FAILURE;
+
     pthread_mutex_unlock(&mutex);
     return status;
 }
@@ -477,6 +610,7 @@ int main(int argc, char *argv[])
     pthread_t collector;
     pthread_t watcher;
     int status;
+
     main_thread = pthread_self();
 
     if (argc > 2 ||
@@ -498,13 +632,12 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    socket_path = path;
-
     memset(&address, 0, sizeof(address));
     address.sun_family = AF_UNIX;
     memcpy(address.sun_path, path, (size_t)n + 1);
 
     listener = socket(AF_UNIX, SOCK_STREAM, 0);
+
     if (listener == -1)
     {
         perror("socket");
@@ -529,16 +662,19 @@ int main(int argc, char *argv[])
 
     sigemptyset(&completion_signals);
     sigaddset(&completion_signals, SIGUSR1);
+
     sigemptyset(&termination_signals);
     sigaddset(&termination_signals, SIGINT);
     sigaddset(&termination_signals, SIGTERM);
     sigaddset(&termination_signals, SIGHUP);
+
     sigset_t blocked = completion_signals;
     sigaddset(&blocked, SIGINT);
     sigaddset(&blocked, SIGTERM);
     sigaddset(&blocked, SIGHUP);
 
     int error = pthread_sigmask(SIG_BLOCK, &blocked, NULL);
+
     if (error != 0)
     {
         errno = error;
@@ -562,8 +698,8 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    error = pthread_create(&collector, NULL,
-                           collect_reads, NULL);
+    error = pthread_create(&collector, NULL, collect_reads, NULL);
+
     if (error != 0)
     {
         errno = error;
@@ -573,16 +709,21 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    error = pthread_create(&watcher, NULL, watch_termination, NULL);
+    error = pthread_create(&watcher, NULL,
+                           watch_termination, NULL);
+
     if (error != 0)
     {
         errno = error;
         perror("pthread_create termination");
+
         pthread_mutex_lock(&mutex);
         collector_done = 1;
         pthread_mutex_unlock(&mutex);
+
         (void)pthread_kill(collector, SIGUSR1);
         (void)pthread_join(collector, NULL);
+
         close(listener);
         unlink(path);
         return EXIT_FAILURE;
@@ -600,11 +741,13 @@ int main(int argc, char *argv[])
     pthread_mutex_lock(&mutex);
     collector_done = 1;
     pthread_mutex_unlock(&mutex);
+
     (void)pthread_kill(collector, SIGUSR1);
     (void)pthread_join(collector, NULL);
 
     if (!stopping)
         (void)pthread_kill(watcher, SIGTERM);
+
     (void)pthread_join(watcher, NULL);
 
     close(listener);

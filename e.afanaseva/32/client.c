@@ -7,10 +7,11 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <termios.h>
-#include <unistd.h>
 #include <time.h>
-#define LINE_LIMIT 1024
-#define BUFFER_SIZE 8192
+#include <unistd.h>
+
+#define LINE_LIMIT 80
+#define BUFFER_SIZE 4096
 
 static struct termios saved_terminal;
 static volatile sig_atomic_t interrupted = 0;
@@ -57,7 +58,6 @@ static int write_all(int fd, const unsigned char *data,
         data += n;
         length -= (size_t)n;
     }
-
     return 0;
 }
 
@@ -117,8 +117,7 @@ error:
     return EXIT_FAILURE;
 }
 
-static void show_line(const unsigned char *line,
-                      size_t length)
+static void show_line(const unsigned char *line, size_t length)
 {
     fprintf(stderr, "\r\033[2K%.*s",
             (int)length, (const char *)line);
@@ -143,8 +142,8 @@ static int send_terminal(int fd)
 {
     struct termios original;
     struct termios settings;
-
     unsigned char line[LINE_LIMIT + 1];
+
     size_t length = 0;
     int escape = 0;
     int status = EXIT_SUCCESS;
@@ -162,6 +161,7 @@ static int send_terminal(int fd)
     }
 
     saved_terminal = original;
+
     if (atexit(restore_terminal) != 0)
         return EXIT_FAILURE;
 
@@ -169,6 +169,7 @@ static int send_terminal(int fd)
     memset(&action, 0, sizeof(action));
     action.sa_handler = input_signal;
     sigemptyset(&action.sa_mask);
+
     if (sigaction(SIGTERM, &action, NULL) == -1 ||
         sigaction(SIGINT, &action, NULL) == -1 ||
         sigaction(SIGHUP, &action, NULL) == -1 ||
@@ -181,14 +182,13 @@ static int send_terminal(int fd)
 
     settings = original;
     settings.c_lflag &=
-        (tcflag_t) ~(ICANON | ECHO | ISIG | IEXTEN);
+        (tcflag_t)~(ICANON | ECHO | ISIG | IEXTEN);
     settings.c_iflag &=
-        (tcflag_t) ~(IXON | IXOFF);
+        (tcflag_t)~(IXON | IXOFF);
     settings.c_cc[VMIN] = 1;
     settings.c_cc[VTIME] = 0;
 
-    if (tcsetattr(STDIN_FILENO, TCSANOW,
-                  &settings) == -1)
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &settings) == -1)
     {
         perror("tcsetattr");
         return EXIT_FAILURE;
@@ -210,21 +210,27 @@ static int send_terminal(int fd)
             status = 128 + interrupted;
             break;
         }
+
         if (suspend_requested)
         {
             suspend_requested = 0;
             restore_terminal();
-            if (raise(SIGSTOP) == -1 || wait_foreground() == -1 ||
-                tcsetattr(STDIN_FILENO, TCSANOW, &settings) == -1)
+
+            if (raise(SIGSTOP) == -1 ||
+                wait_foreground() == -1 ||
+                tcsetattr(STDIN_FILENO, TCSANOW,
+                          &settings) == -1)
             {
                 perror("resume terminal");
                 status = EXIT_FAILURE;
                 break;
             }
+
             terminal_active = 1;
             show_line(line, length);
             continue;
         }
+
         unsigned char key;
         ssize_t n = read(STDIN_FILENO, &key, 1);
 
@@ -272,6 +278,7 @@ static int send_terminal(int fd)
             }
 
             terminal_active = 0;
+
             if (raise(SIGSTOP) == -1 ||
                 wait_foreground() == -1 ||
                 tcsetattr(STDIN_FILENO, TCSANOW,
@@ -345,7 +352,6 @@ static int send_terminal(int fd)
     }
 
     fputc('\n', stderr);
-
     restore_terminal();
     return status;
 }
@@ -356,8 +362,7 @@ static int send_stdin(int fd)
 
     for (;;)
     {
-        ssize_t n = read(STDIN_FILENO, buffer,
-                         sizeof(buffer));
+        ssize_t n = read(STDIN_FILENO, buffer, sizeof(buffer));
 
         if (n == 0)
             return EXIT_SUCCESS;
@@ -378,8 +383,7 @@ static int send_stdin(int fd)
     }
 }
 
-static int connect_server(const struct sockaddr_un *address,
-                          int retry)
+static int connect_server(const struct sockaddr_un *address, int retry)
 {
     for (int attempt = 0;; attempt++)
     {
